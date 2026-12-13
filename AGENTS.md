@@ -13,7 +13,9 @@ src/ollama_queue_proxy/
   main.py             FastAPI app + lifespan — wires together all managers
   config.py           Config dataclass, load_config() from YAML
   auth.py             AuthManager — per-client API key validation
-  queue.py            PriorityQueueManager — priority queue, TTL, pause/resume
+  queue.py            PriorityQueueManager — priority queue, TTL, pause/resume,
+                      dispatch order and waiting-request cancellation
+  tracking.py         RequestRegistry — bounded per-request status metadata
   proxy.py            dispatch_request() — forwards requests to selected Ollama host
   routing.py          RoutingTable — model-to-host assignment
   hosts.py            HostManager — Ollama host pool, health checks
@@ -25,6 +27,7 @@ src/ollama_queue_proxy/
   webhooks.py         WebhookManager — posts queue events to a webhook URL
   routes/
     queue.py          Queue management endpoints (/queue/status, /queue/pause, etc.)
+    requests.py       Per-request status, cancel, whoami (/queue/request/{id})
     status.py         Health and metrics endpoints
 tests/                pytest tests
 config.example.yml    Reference configuration
@@ -38,7 +41,8 @@ Dockerfile            Docker image
 | `main.py`         | App entrypoint, lifespan startup/shutdown, manager wiring        |
 | `config.py`       | YAML config loading; all tunables defined here                    |
 | `auth.py`         | Per-client key lookup and validation                              |
-| `queue.py`        | Async priority queue, TTL expiry, pause/resume per client         |
+| `queue.py`        | Async priority queue, TTL expiry, pause/resume, dispatch order   |
+| `tracking.py`     | Bounded request registry behind the v1 status API                |
 | `proxy.py`        | Upstream dispatch, timeout, error handling                        |
 | `routing.py`      | Maps model names to target host(s)                                |
 | `hosts.py`        | Host pool management and health polling                           |

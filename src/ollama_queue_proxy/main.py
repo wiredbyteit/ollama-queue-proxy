@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .auth import AuthManager, scope_denied
@@ -30,12 +30,22 @@ from .queue import (
     QueueItem,
     QueueOverCapacity,
     QueuePaused,
+    RequestCancelled,
     RequestExpired,
 )
 from .routes.dashboard import router as dashboard_router
 from .routes.queue import router as queue_router
+from .routes.requests import router as requests_router
 from .routes.status import router as status_router
 from .routing import RoutingTable
+from .tracking import (
+    CANCELLED,
+    COMPLETED,
+    EXPIRED,
+    FAILED,
+    REJECTED,
+    RequestRegistry,
+)
 from .webhooks import WebhookManager, validate_webhook_url
 
 logger = logging.getLogger(__name__)
@@ -51,6 +61,7 @@ class AppState:
     routing_table: RoutingTable
     embedding_cache: EmbeddingCache | None = None
     concurrency_manager: ClientConcurrencyManager | None = None
+    tracking: RequestRegistry | None = None
     start_time: datetime = field(default_factory=lambda: datetime.now(UTC))
     client_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     shutting_down: bool = False
@@ -131,6 +142,15 @@ async def lifespan(app: FastAPI):
     if any(k.max_concurrent > 0 for k in config.auth.keys):
         concurrency_manager = ClientConcurrencyManager(config.auth.keys)
 
+    # Bounded in-memory registry for the per-request status API. No task, no
+    # timer: cleanup is lazy on read. Disabled tracking leaves every code path
+    # below untouched (the field is simply None).
+    tracking = RequestRegistry(
+        enabled=config.tracking.enabled,
+        max_records=config.tracking.max_records,
+        retention_seconds=config.tracking.retention_seconds,
+    )
+
     state = AppState(
         config=config,
         auth_manager=auth_manager,
@@ -140,6 +160,7 @@ async def lifespan(app: FastAPI):
         routing_table=routing_table,
         embedding_cache=embedding_cache,
         concurrency_manager=concurrency_manager,
+        tracking=tracking,
         client_stats=client_stats,
     )
     app.state.oqp = state
@@ -197,6 +218,9 @@ app = FastAPI(
 app.add_middleware(RequestContextMiddleware)
 app.include_router(status_router)
 app.include_router(queue_router)
+# Registered before the catch-all like every other router: an unmatched
+# /queue/request/... must answer itself, not be proxied to Ollama as inference.
+app.include_router(requests_router)
 # Registered unconditionally, before the catch-all. Registering it only when enabled
 # would leave /dashboard falling through to the proxy — refused as inference, or
 # forwarded to Ollama — instead of answering the 404 that discloses least.
@@ -353,9 +377,27 @@ async def _enqueue_request(
     # RuntimeError in Python 3.12+ when called outside a running event loop.
     future: asyncio.Future = asyncio.get_running_loop().create_future()
 
+    # Start tracking only once the request is certain to be admitted: the
+    # metadata fast path and a cache hit both return above, and a record left
+    # behind by those would sit in "queued" forever.
+    tracking = state.tracking
+    if tracking is not None:
+        tracking.start(
+            request_id,
+            client_id=client_id,
+            model=extract_model(body),
+            endpoint=path,
+            tier=tier,
+        )
+
     conc_mgr = state.concurrency_manager
 
     async def dispatch_fn():
+        # "Generating" begins when a worker actually takes the request, not
+        # when the client sent it. This is also where the final queue wait is
+        # frozen, so a long generation cannot inflate the reported wait.
+        if tracking is not None:
+            tracking.mark_dispatched(request_id)
         # Per-client concurrency cap: acquire slot before upstream, release after
         if conc_mgr is not None:
             await conc_mgr.acquire(client_id, reentries=reentries)
@@ -384,7 +426,11 @@ async def _enqueue_request(
 
     try:
         position = await state.queue_manager.enqueue(item)
+        if tracking is not None:
+            tracking.mark_queued(request_id, seq=item.seq, position=position)
     except QueueFull as e:
+        if tracking is not None:
+            tracking.finish(request_id, REJECTED, detail="queue full")
         retry_after = state.queue_manager.retry_after(e.tier)
         if client_id:
             cs = state.client_stats.setdefault(
@@ -397,6 +443,8 @@ async def _enqueue_request(
             headers={"Retry-After": str(retry_after)},
         )
     except QueueOverCapacity as e:
+        if tracking is not None:
+            tracking.finish(request_id, REJECTED, detail="queue over capacity")
         retry_after = state.queue_manager.retry_after(e.tier)
         if client_id:
             cs = state.client_stats.setdefault(
@@ -409,6 +457,8 @@ async def _enqueue_request(
             headers={"Retry-After": str(retry_after)},
         )
     except QueuePaused as e:
+        if tracking is not None:
+            tracking.finish(request_id, REJECTED, detail=f"tier '{e.tier}' paused")
         return JSONResponse(
             status_code=503,
             content={"error": f"queue tier '{e.tier}' is paused", "request_id": request_id},
@@ -417,11 +467,32 @@ async def _enqueue_request(
     try:
         response = await future
     except RequestExpired as e:
+        if tracking is not None:
+            tracking.finish(request_id, EXPIRED, detail="max_wait exceeded")
         return JSONResponse(
             status_code=503,
             content={"error": "request expired in queue", "request_id": e.request_id},
         )
+    except RequestCancelled:
+        if tracking is not None:
+            tracking.finish(request_id, CANCELLED, detail="cancelled while waiting")
+        return JSONResponse(
+            status_code=409,
+            content={"error": "request cancelled in queue", "request_id": request_id},
+        )
+    except asyncio.CancelledError:
+        # Client disconnected (or the server is shutting down) before dispatch.
+        # Remove the item so it does not occupy a queue slot, then let the
+        # cancellation continue.
+        if tracking is not None:
+            tracking.finish(request_id, CANCELLED, detail="client disconnected")
+        if not future.done():
+            future.cancel()
+        await state.queue_manager.cancel(request_id)
+        raise
     except Exception as e:
+        if tracking is not None:
+            tracking.finish(request_id, FAILED, detail="upstream error")
         logger.error("dispatch.error request_id=%s error=%s", request_id, e)
         return JSONResponse(
             status_code=503,
@@ -450,10 +521,49 @@ async def _enqueue_request(
                 path, cache_body_data, cache_model, response.body, client_id
             )
 
+    if tracking is not None:
+        response = _track_response_completion(tracking, request_id, response)
+
     response.headers["X-Queue-Wait-Time"] = str(wait_ms)
     if waited:
         response.headers["X-Queue-Position"] = str(position)
 
+    return response
+
+
+def _track_response_completion(
+    tracking: RequestRegistry, request_id: str, response: JSONResponse | StreamingResponse
+):
+    """Finish the tracked record when the CLIENT-visible work is done.
+
+    A buffered JSON response is finished here. A streaming one is finished when
+    its body ends, fails, or is abandoned by a disconnect — marking it complete
+    on headers alone would report `generating` as finished while tokens are
+    still arriving.
+    """
+    if isinstance(response, StreamingResponse):
+        inner = response.body_iterator
+
+        async def _tracked_stream():
+            try:
+                async for chunk in inner:
+                    yield chunk
+            except asyncio.CancelledError:
+                tracking.finish(request_id, CANCELLED, detail="client disconnected")
+                raise
+            except Exception:
+                tracking.finish(request_id, FAILED, detail="stream interrupted")
+                raise
+            else:
+                tracking.finish(request_id, COMPLETED)
+
+        response.body_iterator = _tracked_stream()
+        return response
+
+    if response.status_code >= 500:
+        tracking.finish(request_id, FAILED, detail=f"upstream status {response.status_code}")
+    else:
+        tracking.finish(request_id, COMPLETED)
     return response
 
 

@@ -281,3 +281,24 @@ dashboard:
   # the header or a forward-auth layer that sets a cookie; the page's own polls are
   # same-origin and inherit whatever authenticated the page. No key is embedded in the
   # HTML.
+
+# ---------------------------------------------------------------------------
+# Live per-request tracking (v0.6.0)
+# ---------------------------------------------------------------------------
+tracking:
+  # Serves GET /queue/request/{id}, POST /queue/request/{id}/cancel,
+  # GET /queue/requests and GET /queue/whoami, and fills the dashboard's Live
+  # requests table. Disabling it makes the per-request endpoints answer 404; no
+  # other endpoint or client changes.
+  enabled: true
+
+  # Hard bound on remembered requests. A record is scheduling metadata only
+  # (id, client, model NAME, endpoint, tier, timestamps, state) — about 300
+  # bytes — so the default costs roughly 600 KB at worst. Oldest records are
+  # dropped first.
+  max_records: 2048
+
+  # How long a FINISHED request stays queryable, in seconds. Waiting requests
+  # are never aged out, so a live request cannot become invisible mid-queue.
+  # 0 keeps finished records until max_records evicts them.
+  retention_seconds: 300

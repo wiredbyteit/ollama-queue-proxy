@@ -4,8 +4,9 @@ Three properties carry the weight here and none of them is visible from a 200:
 
   1. Disabled means 404, not 401 — a disabled feature must not confirm it exists.
   2. The page never embeds a credential, and never renders API data as markup.
-  3. It offers no control surface. It is reachable with `read`, so a pause button would
-     be dead UI for most callers and an escalation for the rest.
+  3. Its only control is disabling one WAITING request, drawn only when /queue/whoami
+     proves the presented key has `management`. Pause, resume, drain and flush stay off
+     the page, so nothing here can starve another client's work.
 """
 
 from __future__ import annotations
@@ -164,9 +165,15 @@ def test_no_management_endpoint_is_referenced(endpoint):
     assert endpoint not in _page()
 
 
-def test_the_page_issues_no_state_changing_requests():
+def test_the_only_state_changing_request_is_a_management_gated_cancel():
     page = _page()
-    assert "method:" not in page and '"POST"' not in page and "'POST'" not in page
+    # Exactly one POST exists, it targets the per-request cancel route, and the
+    # button that sends it is drawn only when /queue/whoami reported management.
+    assert re.findall(r'method:\s*"([A-Z]+)"', page) == ["POST"]
+    assert '"/cancel"' in page
+    assert "queue/request/" in page
+    assert "if (mayManage" in page, "a read key must never be offered the control"
+    assert 'method: "DELETE"' not in page
 
 
 def test_the_management_check_is_not_vacuous():

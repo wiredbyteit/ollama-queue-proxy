@@ -2,6 +2,58 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+Live per-request queue tracking. Additive: no existing endpoint, header, config key or
+client behaviour changes, and a client that knows nothing about the feature keeps working
+unchanged. WBIT fork.
+
+### Added
+- **`GET /queue/request/{request_id}`** — the status of ONE request: state (`queued`,
+  `generating`, `completed`, `cancelled`, `expired`, `rejected`, `failed`), effective
+  priority after the key's ceiling, live queue position, requests ahead, elapsed waiting
+  time and the final queue wait once dispatched. Versioned (`api_version: 1`) and
+  documented in `docs/queue-status-api.md`.
+- **`POST /queue/request/{request_id}/cancel`** — cancel a request that is still WAITING.
+  409 once a worker has taken it, because the proxy does not pretend to interrupt
+  generation it cannot stop.
+- **`GET /queue/requests`** and **`GET /queue/whoami`** — the caller's own pending
+  requests (every client's for a `management` key), and the identity/scope of the
+  presented key. Used by the dashboard.
+- **Positions are exact or marked inexact.** `enqueue()` now assigns a global admission
+  sequence, so a position is the rank in the scheduler's real order — tier first, then
+  arrival — across ALL tiers. The old figure was `qsize() + 1` of one tier, which called a
+  request behind fifty low-priority jobs "position 1". When the rank cannot be proven
+  (the item was just dequeued, a paused tier, no such id) the payload says
+  `position_exact: false` rather than presenting a guess as fact.
+- **`X-Request-ID` is honoured before inference starts**, so a client can generate its own
+  id and poll from the moment it sends. Ids are echoed and validated: 1-128 characters of
+  `[A-Za-z0-9._:-]`, anything else is replaced with a generated id rather than reflected
+  into headers and logs.
+- **`GET /health` advertises `capabilities: ["queue.request.status/v1"]`** so a client can
+  detect the feature once and fall back cleanly on a plain Ollama server.
+- **Dashboard:** a Live requests table (state, client, model, tier, waiting time,
+  position) that polls `queue/requests`, plus an inline Cancel shown only when
+  `/queue/whoami` proves the presented key has `management`.
+- **`tracking:` config section** (`enabled`, `max_records`, `retention_seconds`).
+  Metadata only — no prompt, response, credential or body — bounded by count and by
+  retention, pruned lazily on read. No background task.
+
+### Security
+- A request's status and cancellation are bound to the key that admitted it. Another
+  client receives exactly the 404 a nonexistent id receives, so the endpoint cannot be
+  used to discover that someone else's request exists. `management` keeps the
+  administrative view it already had.
+
+### Compatibility
+- Unmodified Ollama and OpenAI-compatible clients see no change: no queue status is
+  injected into responses, streams, tool calls or JSON bodies. The status surface is a
+  separate, opt-in path.
+- Streaming completion is tracked when the stream ends, fails, or is abandoned by a
+  disconnect, so a record cannot report "completed" while tokens are still arriving.
+- A client disconnect before dispatch removes the waiting item and frees its queue slot
+  and bytes.
+
 ## [0.5.3] - 2026-11-06
 
 Security release. Upgrade if your embedding-cache `backend` URL carries a password.

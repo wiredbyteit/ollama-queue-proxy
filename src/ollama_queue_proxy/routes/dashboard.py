@@ -159,6 +159,12 @@ _PAGE = """<!DOCTYPE html>
 
 <div class="tiles" id="tiles"></div>
 
+<h2>Live requests</h2>
+<table><thead><tr>
+  <th>State</th><th>Client</th><th>Model</th><th>Tier</th>
+  <th class="n">Waiting</th><th class="n">Position</th><th>Request</th><th></th>
+</tr></thead><tbody id="requests"></tbody></table>
+
 <h2>Queue tiers</h2>
 <table><thead><tr>
   <th>Tier</th><th class="n">Depth</th><th class="n">Max</th>
@@ -176,13 +182,18 @@ _PAGE = """<!DOCTYPE html>
   <th>Client</th><th>Description</th><th class="n">Processed</th><th class="n">Rejected</th>
 </tr></thead><tbody id="clients"></tbody></table>
 
-<footer>Read-only view. Pause, resume, drain and flush require a management key and are
-not exposed here.</footer>
+<footer>Positions come from the live dispatch order (tier, then arrival) and are marked
+~ when the proxy cannot prove the rank. Cancel requires a management key; pause, resume,
+drain and flush are not exposed here.</footer>
 
 <script nonce="__NONCE__">
 "use strict";
 var REFRESH_MS = __REFRESH_MS__;
 var timer = null;
+// Resolved once from /queue/whoami. A read key sees only its own requests and
+// gets no cancel control, so the page must not draw a button that will 403.
+var mayManage = false;
+var whoamiKnown = false;
 
 // Every cell goes through here. textContent, never innerHTML: client_id, host name and
 // model names are operator-supplied strings that arrive verbatim from the API, and this
@@ -229,6 +240,66 @@ function duration(total) {
   if (h > 0) { return h + "h " + m + "m"; }
   if (m > 0) { return m + "m " + (s % 60) + "s"; }
   return s + "s";
+}
+
+function wait_label(ms) {
+  if (typeof ms !== "number" || !isFinite(ms) || ms < 0) { return "\\u2014"; }
+  var s = Math.round(ms / 1000);
+  if (s < 60) { return s + "s"; }
+  return Math.floor(s / 60) + "m " + (s % 60) + "s";
+}
+
+function request_row(r) {
+  var tr = document.createElement("tr");
+  cell(tr, r.state, false, r.state === "generating" ? "ok" : null);
+  cell(tr, r.client_id);
+  cell(tr, r.model);
+  cell(tr, r.priority);
+  cell(tr, wait_label(r.wait_ms), true);
+  var position = r.position;
+  if (position !== null && position !== undefined) {
+    cell(tr, (r.position_exact ? "" : "~") + position, true);
+  } else {
+    cell(tr, null, true);
+  }
+  cell(tr, r.request_id ? String(r.request_id).slice(0, 8) : null);
+  var actions = document.createElement("td");
+  if (mayManage && r.state === "queued" && r.cancellable) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Cancel";
+    button.style.cssText =
+      "font:inherit;font-size:0.8rem;padding:0.15rem 0.5rem;border-radius:5px;" +
+      "border:1px solid var(--line);background:var(--card);color:var(--bad);cursor:pointer";
+    button.addEventListener("click", function () {
+      button.disabled = true;
+      fetch("queue/request/" + encodeURIComponent(r.request_id) + "/cancel", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Accept": "application/json" }
+      }).then(function (resp) {
+        if (!resp.ok) { throw new Error("cancel: HTTP " + resp.status); }
+        refresh();
+      }).catch(function (e) {
+        button.disabled = false;
+        fail(String(e && e.message ? e.message : e));
+      });
+    });
+    actions.appendChild(button);
+  }
+  tr.appendChild(actions);
+  return tr;
+}
+
+function renderRequests(payload) {
+  var body = document.getElementById("requests");
+  body.textContent = "";
+  var list = (payload && payload.requests) || [];
+  if (list.length === 0) {
+    emptyRow(body, 8, "no requests waiting or generating");
+    return;
+  }
+  list.forEach(function (r) { body.appendChild(request_row(r)); });
 }
 
 function renderSummary(s) {
@@ -306,7 +377,7 @@ function refresh() {
   // Same-origin and relative, sent with credentials: whatever authenticated the page
   // authenticates these, so no key is ever embedded in the document.
   var opts = { credentials: "same-origin", headers: { "Accept": "application/json" } };
-  Promise.all([
+  var jobs = [
     fetch("queue/summary", opts).then(function (r) {
       if (!r.ok) { throw new Error("summary: HTTP " + r.status); }
       return r.json();
@@ -314,10 +385,30 @@ function refresh() {
     fetch("queue/status", opts).then(function (r) {
       if (!r.ok) { throw new Error("status: HTTP " + r.status); }
       return r.json();
+    }),
+    fetch("queue/requests", opts).then(function (r) {
+      if (!r.ok) { throw new Error("requests: HTTP " + r.status); }
+      return r.json();
     })
-  ]).then(function (both) {
-    renderSummary(both[0]);
-    renderStatus(both[1]);
+  ];
+  // One extra read on the first refresh only: scope does not change while the
+  // page is open, so polling it every few seconds would be pure waste.
+  if (!whoamiKnown) {
+    jobs.push(
+      fetch("queue/whoami", opts).then(function (r) {
+        if (!r.ok) { throw new Error("whoami: HTTP " + r.status); }
+        return r.json();
+      }).then(function (who) {
+        mayManage = who.management === true;
+        whoamiKnown = true;
+        return null;
+      })
+    );
+  }
+  Promise.all(jobs).then(function (results) {
+    renderSummary(results[0]);
+    renderStatus(results[1]);
+    renderRequests(results[2]);
     document.getElementById("err").style.display = "none";
     document.getElementById("meta").textContent =
       "updated " + new Date().toLocaleTimeString();

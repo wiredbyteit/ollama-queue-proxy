@@ -356,6 +356,35 @@ class KeepAliveConfig(BaseModel):
     override: bool = False
 
 
+class TrackingConfig(BaseModel):
+    """Live per-request tracking (`GET /queue/request/{id}`).
+
+    Records hold scheduling metadata only: id, client, model name, endpoint,
+    tier, timestamps and state. No body, no prompt, no response. `max_records`
+    bounds memory outright (about 300 bytes per record); `retention_seconds`
+    bounds how long a FINISHED record stays queryable. Waiting records are
+    never aged out, so a live request cannot become invisible mid-queue.
+    """
+
+    enabled: bool = True
+    max_records: int = 2048
+    retention_seconds: int = 300
+
+    @field_validator("max_records")
+    @classmethod
+    def positive_max_records(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"tracking.max_records must be >= 1, got {v}")
+        return v
+
+    @field_validator("retention_seconds")
+    @classmethod
+    def non_negative_retention(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"tracking.retention_seconds must be >= 0, got {v}")
+        return v
+
+
 class Config(BaseModel):
     proxy: ProxyConfig = ProxyConfig()
     ollama: OllamaConfig
@@ -369,6 +398,7 @@ class Config(BaseModel):
     embedding_cache: EmbeddingCacheConfig = EmbeddingCacheConfig()
     keep_alive: KeepAliveConfig = KeepAliveConfig()
     dashboard: DashboardConfig = DashboardConfig()
+    tracking: TrackingConfig = TrackingConfig()
 
     @model_validator(mode="after")
     def validate_v2_constraints(self) -> Config:

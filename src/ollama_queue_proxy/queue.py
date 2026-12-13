@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +27,10 @@ class QueueItem:
     dispatch_fn: Callable[[], Awaitable[Any]]
     position: int = 0
     nbytes: int = 0
+    # Monotonic admission order across ALL tiers. The scheduler dispatches by
+    # (tier rank, seq), so seq is what makes an exact queue position derivable
+    # without inspecting the asyncio queues themselves.
+    seq: int = 0
 
 
 @dataclass
@@ -75,6 +79,12 @@ class PriorityQueueManager:
         # no error anywhere. Holding a strong reference until the task completes is
         # the documented way to prevent it (RUF006).
         self._event_tasks: set[asyncio.Task] = set()
+        # Mirror of what is WAITING, by tier, in dispatch order. Holds request
+        # ids only — never QueueItems, which retain request bodies via their
+        # dispatch closure. This is what `dispatch_order()` reads, so a status
+        # query costs a list walk and allocates nothing per request.
+        self._waiting: dict[str, OrderedDict[int, str]] = {t: OrderedDict() for t in TIERS}
+        self._next_seq = 0
 
     def add_event_callback(self, cb: Callable) -> None:
         self._event_callbacks.append(cb)
@@ -134,9 +144,16 @@ class PriorityQueueManager:
             )
             raise QueueOverCapacity(tier, self._overflow_code)
 
-        position = q.qsize() + 1
+        # Rank in the real dispatch order: everything already waiting in a
+        # higher tier, plus everything ahead in this tier, plus this item.
+        # The old `q.qsize() + 1` counted only this tier, so a request behind
+        # fifty low-priority jobs and nothing else was reported as "position 1".
+        self._next_seq += 1
+        item.seq = self._next_seq
+        position = self._position_for_enqueue(tier, item.seq)
         item.position = position
         await q.put(item)
+        self._waiting[tier][item.seq] = item.request_id
         self._queued_bytes += item.nbytes
         self._has_items.set()
 
@@ -164,6 +181,7 @@ class PriorityQueueManager:
                         pass
 
                 if item is not None:
+                    self._waiting[item.tier].pop(item.seq, None)
                     # Released at DEQUEUE, not at completion: the ceiling is on bytes
                     # WAITING in the queue. Bytes in flight are bounded separately by
                     # proxy.max_concurrent. Placed before the expiry branch below so
@@ -217,6 +235,81 @@ class PriorityQueueManager:
     def _all_empty(self) -> bool:
         return all(q.empty() for q in self._queues.values())
 
+    def _higher_tier_depth(self, tier: str) -> int:
+        return sum(self._queues[t].qsize() for t in TIERS[: TIERS.index(tier)])
+
+    def _position_for_enqueue(self, tier: str, seq: int) -> int:
+        """1-based rank this request will occupy once queued.
+
+        Dispatch order is tier rank first, then arrival, so everything ahead is
+        exactly the waiting items in higher tiers plus the earlier items in this
+        one. `seq` is the maximum admission order so far, which is what makes
+        that count sound without enumerating the queue.
+        """
+        ahead_same_tier = sum(1 for s in self._waiting[tier] if s < seq)
+        return self._higher_tier_depth(tier) + ahead_same_tier + 1
+
+    def dispatch_order(self) -> list[str]:
+        """Request ids in the order the scheduler will dispatch them.
+
+        Workers pull from `high`, then `normal`, then `low`, and each asyncio
+        queue is FIFO — which matches the per-tier OrderedDict exactly.
+        """
+        return [rid for tier in TIERS for rid in self._waiting[tier].values()]
+
+    def position_of(self, request_id: str) -> tuple[int | None, bool]:
+        """(rank, exact) for a waiting request.
+
+        `exact` is False when the id is not in the waiting index: the item was
+        just dequeued by a worker, or it never queued. Reporting the stale
+        enqueue rank as exact would be the guess this feature exists to avoid.
+        """
+        order = self.dispatch_order()
+        try:
+            return order.index(request_id) + 1, True
+        except ValueError:
+            return None, False
+
+    async def cancel(self, request_id: str) -> bool:
+        """Remove a WAITING request from its tier. True if one was removed.
+
+        Draining and refilling the tier uses only non-blocking queue calls, so
+        no other task can observe the queue mid-move: between `get_nowait()`
+        and `put_nowait()` there is no await. That is what makes the removal
+        atomic without touching asyncio.Queue internals.
+        """
+        for tier in TIERS:
+            index = self._waiting[tier]
+            seq = next((s for s, rid in index.items() if rid == request_id), None)
+            if seq is None:
+                continue
+            q = self._queues[tier]
+            keep: list[QueueItem] = []
+            target: QueueItem | None = None
+            while True:
+                try:
+                    queued = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if target is None and queued.request_id == request_id:
+                    target = queued
+                else:
+                    keep.append(queued)
+            for queued in keep:
+                q.put_nowait(queued)
+            index.pop(seq, None)
+            if target is None:
+                # Lost the race to a worker that already dequeued it. Its own
+                # dispatch path owns the outcome from here.
+                return False
+            self._queued_bytes = max(0, self._queued_bytes - target.nbytes)
+            if not target.future.done():
+                target.future.set_exception(RequestCancelled(tier, request_id))
+            if not q.empty():
+                self._has_items.set()
+            return True
+        return False
+
     def queue_depths(self) -> dict[str, int]:
         return {t: self._queues[t].qsize() for t in TIERS}
 
@@ -253,6 +346,7 @@ class PriorityQueueManager:
             while not self._queues[t].empty():
                 try:
                     item = self._queues[t].get_nowait()
+                    self._waiting[t].pop(item.seq, None)
                     item.future.set_exception(QueueFlushed(t))
                     dropped += 1
                 except asyncio.QueueEmpty:
@@ -290,6 +384,14 @@ class QueueFlushed(Exception):
 
 
 class RequestExpired(Exception):
+    def __init__(self, tier: str, request_id: str) -> None:
+        self.tier = tier
+        self.request_id = request_id
+
+
+class RequestCancelled(Exception):
+    """Cancelled by its owner (or an administrator) while still waiting."""
+
     def __init__(self, tier: str, request_id: str) -> None:
         self.tier = tier
         self.request_id = request_id

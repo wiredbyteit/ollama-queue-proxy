@@ -37,6 +37,26 @@ def scope_denied(request: Request, required: str) -> JSONResponse:
     )
 
 
+async def require_identity(
+    request: Request, required: str
+) -> tuple[ApiKeyConfig | None, JSONResponse | None]:
+    """Authenticate and check scope, returning the caller's key as well.
+
+    Routes that need to know WHO is asking — the per-request status and cancel
+    endpoints, which must bind a request to its owner — use this. Everything
+    else uses `require_scope`, which is the same check without the identity.
+    One implementation, so the identity a route acts on is always the identity
+    authentication just proved, never a header read a second time.
+    """
+    state = request.app.state.oqp
+    key_cfg, err = await state.auth_manager.authenticate(request)
+    if err:
+        return None, err
+    if state.config.auth.enabled and (key_cfg is None or not key_cfg.allows(required)):
+        return None, scope_denied(request, required)
+    return key_cfg, None
+
+
 async def require_scope(request: Request, required: str) -> JSONResponse | None:
     """Authenticate, then check scope. Returns an error response, or None to proceed.
 
@@ -44,13 +64,8 @@ async def require_scope(request: Request, required: str) -> JSONResponse | None:
     there is no key, so there is no scope to check and the route is open — the existing
     documented auth-off caveat, which now covers scope as well as `management`.
     """
-    state = request.app.state.oqp
-    key_cfg, err = await state.auth_manager.authenticate(request)
-    if err:
-        return err
-    if state.config.auth.enabled and (key_cfg is None or not key_cfg.allows(required)):
-        return scope_denied(request, required)
-    return None
+    _key_cfg, err = await require_identity(request, required)
+    return err
 
 
 class AuthManager:

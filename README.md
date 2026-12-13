@@ -575,6 +575,78 @@ Every value is a scalar and it carries no `client_id`, no host URL and no key co
 
 ---
 
+## Live request tracking
+
+Until 0.6.0 the queue could tell you how many requests were waiting but not
+whether YOURS was one of them, where it sat, or whether it had started. INTEGER
+positions were reported at enqueue time from a single tier's size, which called
+a request behind fifty low-priority jobs "position 1".
+
+Now a client generates an id, sends it, and asks about that one request:
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" \
+     -H "X-Request-ID: my-request-1" \
+     -H "X-Queue-Priority: high" \
+     -d '{"model":"qwen3.6:35b","messages":[{"role":"user","content":"hi"}]}' \
+     http://forge:11435/api/chat &
+
+curl -s -H "Authorization: Bearer $KEY" \
+     http://forge:11435/queue/request/my-request-1
+```
+
+```json
+{
+  "api_version": 1,
+  "request_id": "my-request-1",
+  "state": "queued",
+  "priority": "high",
+  "position": 2,
+  "position_exact": true,
+  "requests_ahead": 1,
+  "wait_ms": 4312,
+  "final_wait_ms": null,
+  "elapsed_ms": 4312,
+  "model": "qwen3.6:35b",
+  "cancellable": true
+}
+```
+
+- **Positions are derived, not guessed.** Every admission gets a global
+  sequence number, and the reported rank is the place in the scheduler's real
+  order: tier first, then arrival, across all three tiers. When the rank cannot
+  be proven the payload says `position_exact: false` instead of presenting a
+  stale figure as the truth.
+- **Ownership is enforced.** A client sees and cancels its own requests only.
+  Someone else's id answers exactly like a missing id. `management` keeps the
+  administrative view.
+- **Nothing is injected into inference.** No queue text in streams, tool calls,
+  JSON responses or errors. Clients that know nothing about this keep working.
+- **Detection is one request.** `GET /health` lists `queue.request.status/v1` in
+  `capabilities`. A plain Ollama server never does, so an application can fall
+  back to an ordinary spinner.
+
+Full contract, including field meanings, ownership rules, poll guidance and
+compatibility promises: [`docs/queue-status-api.md`](docs/queue-status-api.md).
+
+Cancelling a waiting request:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $KEY" \
+     http://forge:11435/queue/request/my-request-1/cancel
+# {"status":"cancelled","request_id":"my-request-1"}
+```
+
+Once a worker has taken the request the answer is `409` with the current
+`state`: the proxy will not pretend to interrupt generation it cannot stop.
+
+`tracking.max_records` (default 2048) and `tracking.retention_seconds` (default
+300) bound memory. A record is scheduling metadata only — no prompt, no
+response, no credential, no body — and cleanup is lazy on read, not a background
+task.
+
+---
+
 ## Dashboard
 
 A self-contained read-only HTML page at `/dashboard`, off by default:
@@ -662,7 +734,7 @@ widget:
 |--------|-----------|---------|
 | `X-Queue-Priority` | Request | Set tier: `high`, `normal`, `low` |
 | `X-Client-ID` | Request | Client attribution (overridden by key config when auth enabled) |
-| `X-Request-ID` | Request | Echo or generate; included in all error bodies |
+| `X-Request-ID` | Request | Echo or generate; included in all error bodies. Generate your own to query the request before inference starts |
 | `X-Queue-Wait-Time` | Response | Milliseconds in queue |
 | `X-Queue-Position` | Response | Position at enqueue (omitted if dispatched immediately) |
 | `X-Failover-Host` | Response | Host name that handled the request |
@@ -677,6 +749,10 @@ widget:
 | `GET /health` | None | Liveness probe — always open |
 | `GET /queue/status` | `read` | Full queue, host, client, security state (nested) |
 | `GET /queue/summary` | `read` | Flat scalars for a dashboard tile — see below |
+| `GET /queue/request/{id}` | `read` | Live status of ONE request — state, priority, exact position, wait. Owner or `management` |
+| `POST /queue/request/{id}/cancel` | `read` | Cancel a request that is still WAITING. Owner or `management` |
+| `GET /queue/requests` | `read` | Pending requests: own, or every client's for `management` |
+| `GET /queue/whoami` | `read` | Identity and scope of the presented key |
 | `GET /metrics` | `read` | Prometheus text format |
 | `GET /dashboard` | `read` | Embedded read-only HTML dashboard; 404 unless enabled |
 | `POST /api/embed` | `inference` | Native Ollama embedding endpoint |

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
 
 from ..auth import require_scope
+from ..tracking import STATUS_API_VERSION, STATUS_CAPABILITY
 
 if TYPE_CHECKING:
     from ..main import AppState
@@ -22,8 +23,22 @@ def _pm_label(v: str) -> str:
 
 @router.get("/health")
 async def health():
-    """Lightweight liveness probe — no auth required, no upstream check."""
-    return {"status": "ok"}
+    """Lightweight liveness probe — no auth required, no upstream check.
+
+    Also the capability probe. A client (WBIT Web Builder, a status widget, a
+    future application) reads `capabilities` once and knows whether the
+    per-request status API exists before it relies on it. The list is additive:
+    a new feature appends an id, it never renames an existing one.
+
+    Deliberately no version string, key count or client inventory here: this
+    endpoint is open, and `GET /queue/status` already answers those questions
+    to an authenticated caller.
+    """
+    return {
+        "status": "ok",
+        "api_version": STATUS_API_VERSION,
+        "capabilities": [STATUS_CAPABILITY],
+    }
 
 
 @router.get("/queue/status")
