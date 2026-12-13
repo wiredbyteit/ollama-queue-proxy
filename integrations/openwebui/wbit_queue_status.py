@@ -29,6 +29,7 @@ description: Show this Ollama request's place in the WBIT queue proxy.
 # exact position; that is the recommended integration when the client can set
 # headers (see docs/queue-status-api.md).
 
+import contextlib
 import threading
 import time
 from typing import Any
@@ -93,11 +94,9 @@ class Filter:
     def _emit(self, emitter, description: str, done: bool = False) -> None:
         if not emitter:
             return
-        try:
+        # A status line must never fail the chat.
+        with contextlib.suppress(Exception):
             emitter({"type": "status", "data": {"description": description, "done": done}})
-        except Exception:
-            # A status line must never fail the chat.
-            pass
 
     def _watch(self, model: str, emitter) -> None:
         started = time.monotonic()
@@ -137,9 +136,7 @@ class Filter:
         # the same body would double the polling against the proxy.
         if key in self._threads and self._threads[key].is_alive():
             return body
-        thread = threading.Thread(
-            target=self._watch, args=(model, __event_emitter__), daemon=True
-        )
+        thread = threading.Thread(target=self._watch, args=(model, __event_emitter__), daemon=True)
         self._threads = {k: v for k, v in self._threads.items() if v.is_alive()}
         self._threads[key] = thread
         thread.start()

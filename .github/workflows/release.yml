@@ -181,11 +181,11 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
+          # :latest follows the newest release, which is what the production
+          # container pulls. Older versions stay addressable by exact tag.
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            # :latest follows the newest release, which is what the production
-            # container pulls. Older versions stay addressable by exact tag.
             type=raw,value=latest
 
       - name: Build and push (multi-arch)

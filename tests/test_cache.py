@@ -322,12 +322,18 @@ def test_startup_error_detail_withholds_text_when_url_is_not_clean():
 )
 @pytest.mark.asyncio
 async def test_startup_failure_unix_without_slashes_withholds_detail(url, capsys):
-    """redis-py parses 'unix:' with no '//' and connects to the whole remainder as the
-    socket path, so its real ConnectionError quotes the password."""
-    from redis.asyncio.connection import parse_url
+    """A malformed `unix:` URL must fail closed, never echoing the password.
 
-    path = parse_url(url)["path"]
-    assert SECRET in path  # the premise: redis-py really does put it in the path
+    redis-py before 8.2 parsed `unix:` with no `//` and connected to the whole
+    remainder as the socket path, so its ConnectionError quoted the password.
+    8.2 rejects the same URL inside `parse_url`, which is why this no longer
+    derives the path with `parse_url`: that call now raises for a reason that
+    has nothing to do with the leak under test, and it turns a security
+    regression test into a dependency test. The simulated error below is the
+    shape that leaked, and the assertion is about what reaches stderr.
+    """
+    path = url.removeprefix("unix:")
+    assert SECRET in path  # the premise: the password is in what redis-py received
     cache = EmbeddingCache(make_cfg(backend=url))
     bad_client = AsyncMock()
     bad_client.ping.side_effect = RedisConnectionError(

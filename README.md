@@ -423,12 +423,13 @@ Workers dispatch high before normal before low. Each tier has its own depth limi
 ```python
 # Background embedding job — uses low priority
 import httpx
+
 client = httpx.Client(
     base_url="http://localhost:11435",
     headers={
         "Authorization": "Bearer sk-my-batch-key",
         "X-Queue-Priority": "low",
-    }
+    },
 )
 ```
 
