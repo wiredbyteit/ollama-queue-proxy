@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+- **Exact correlation for the Open WebUI filter**, without touching the proxy: an
+  Ollama connection header of `{"X-Request-ID": "{{CHAT_ID}}"}` makes the proxy record
+  the chat id, so the filter reads `GET /queue/request/{chat id}` and reports the
+  scheduler's own rank.
+- `tests/test_openwebui_filter.py` — 36 tests covering valves, the awaited emitter,
+  discovery, every state, model aliases, attribution, cancellation, timeout and cleanup.
+
+### Changed
+- **`integrations/openwebui/wbit_queue_status.py` rewritten (1.2.0).** Valves now live
+  in `Filter.Valves`, so the settings panel no longer shows "No valves" and saved values
+  are applied. Status lines go through Open WebUI's async emitter and are awaited. The
+  watcher is one `asyncio` task per turn instead of a thread, with a bounded discovery
+  window: a request that has not reached the proxy is reported as such, never as
+  generation. Workspace model aliases resolve through `__model__["info"]["base_model_id"]`.
+  An approximate position is always marked `~`/`approximate`, even when the proxy says
+  the rank itself is exact, and a record that was already generating when the turn began
+  is no longer adopted.
+
 ## [0.6.0] - 2026-12-13
 
 Live per-request queue tracking. Additive: no existing endpoint, header, config key or
